@@ -1,0 +1,7 @@
+.local/
+.evolving-skills/
+__pycache__/
+*.py[cod]
+*.jsonl
+*.bundle
+*.zip

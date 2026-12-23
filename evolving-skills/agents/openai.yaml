@@ -1,0 +1,4 @@
+interface:
+  display_name: "渐进式技能库"
+  short_description: "从本地工作记录提炼可复用技能，逐项编写、按需加载并验证改进"
+  default_prompt: "用 $evolving-skills 从我的本地工作记录中提炼可复用流程，先列清单，再逐项生成并统一验证。"
