@@ -316,7 +316,7 @@ class Workflow(unittest.TestCase):
     def test_after_delivery_only_and_async_route_update(self):
         self.publish()
         match, = self.call("route", "导出核对")
-        event = dict(id=match["id"], version=match["version"], result="miss",
+        event = dict(id=match["id"], version=match["version"], result="miss", corrections=2,
                      term="导出对账", probe="做一次导出对账")
         self.call("after", data=event, error=True)
         self.assertFalse((self.home / "feedback.json").exists())
@@ -325,7 +325,8 @@ class Workflow(unittest.TestCase):
         self.assertFalse((self.home / "feedback.json").exists())
         self.assertEqual(self.call("after", data=event)["state"], "observed")
         self.assertEqual(self.call("job", match["id"])["state"], "none")
-        job = self.call("after", data=dict(event, probe="请做导出对账"), session="b")
+        self.assertEqual(self.call("after", data=dict(event, probe="请做导出对账"), session="b")["count"], 2)
+        job = self.call("after", data=dict(event, probe="导出对账核实"), session="c")
         self.assertEqual(job["state"], "queued")
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
@@ -335,29 +336,106 @@ class Workflow(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(status["state"], "applied")
         self.assertEqual(self.call("route", "导出对账")[0]["id"], match["id"])
-        self.assertEqual(self.call("after", data=event)["state"], "stale")
+        self.assertFalse(any((self.home / "batches").iterdir()))
         self.call("rollback", status["rollback"])
         self.assertEqual(self.call("route", "导出对账"), [])
+
+    def test_simple_tasks_and_brief_limits(self):
+        self.publish()
+        match, = self.call("route", "导出核对")
+        event = dict(delivered=True, id=match["id"], version=match["version"],
+                     result="failed", brief="甲"*29)
+        for n in (None, 0, 1, True):
+            self.assertEqual(self.call("after", "--codex", data=dict(event, corrections=n)),
+                             {"state": "skip"})
+        self.assertFalse((self.home / "pending").exists())
+        event["corrections"] = 2
+        self.call("after", data=dict(event, brief="甲"*30), error=True)
+        self.call("after", data=dict(event, brief="session:abc123"), error=True)
+        self.assertEqual(self.call("after", data=dict(event, reason="不要存储这段详情"*80))["count"], 1)
+        self.assertEqual(self.call("after", data=dict(event, brief="ＣＳＶ 行数！"))["count"], 2)
+        self.assertEqual(self.call("after", data=dict(event, brief="csv行数"), session="b")["count"], 2)
+        self.assertEqual(self.call("after", data=dict(event, brief="第三条同源"))["count"], 2)
+        self.assertFalse((self.home / "feedback.json").exists())
+        self.assertFalse((self.home / "jobs").exists())
+        saved = list((self.home / "pending").rglob("*.txt"))
+        self.assertEqual(len(saved), 2)
+        self.assertTrue(all(len(f.read_text("utf-8")) < 30 for f in saved))
+        meta, = (self.home / "pending").rglob("meta.json")
+        for raw in ("session-a", "不要存储", "甲"):
+            self.assertNotIn(raw, meta.read_text("utf-8"))
+
+    def test_expiry_and_foreground_do_not_read_briefs(self):
+        self.publish()
+        code = """
+import loop, batches
+from pathlib import Path
+from unittest.mock import patch
+name = 'checking-exports'
+version = loop.digest(loop.encode(loop.index()[name]))
+event = dict(id=name, version=version, delivered=True, result='failed', corrections=2)
+clock = 1700000000000000000
+hour = 3600 * 10**9
+def send(brief, elapsed, source='a'):
+    with patch('time.time_ns', return_value=clock+elapsed):
+        return loop.after(dict(event, brief=brief), codex=True, source=source)
+with patch.object(loop, 'launch') as launch, patch.object(loop,'index',side_effect=AssertionError):
+    assert send('计数错误', 0)['count'] == 1
+    original, = batches.PENDING.iterdir()
+    original_read = Path.read_text
+    def guard(p, *args, **kwargs):
+        assert p.name == 'meta.json', p
+        return original_read(p, *args, **kwargs)
+    with patch.object(Path,'read_text',guard):
+        assert send('计数错误。', 8*hour)['count'] == 1
+        assert send('空表保留字段', 10*hour-1, 'b')['count'] == 2
+    for p in original.iterdir():
+        p.write_bytes(b'not-valid-json-or-text\\xff')
+    with patch.object(Path,'read_text',side_effect=AssertionError('expired file was opened')):
+        assert send('引号字段换行', 10*hour, 'c')['count'] == 1
+    assert not original.exists()
+    assert not launch.called
+    current, = batches.PENDING.iterdir()
+    assert len(list(current.glob('*.txt'))) == 1
+"""
+        result = subprocess.run([sys.executable, "-c", code], cwd=SCRIPTS, capture_output=True,
+                                encoding="utf-8", env={**os.environ, "EVOLVING_SKILLS_HOME": str(self.home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_expired_handoff_does_not_block_next_batch(self):
+        self.publish()
+        match, = self.call("route", "导出核对")
+        event = dict(delivered=True, id=match["id"], version=match["version"],
+                     result="failed", corrections=2)
+        for i in range(3):
+            result = self.call("after", data=dict(event, brief=f"修订字段{i}"), session=str(i))
+        self.assertEqual(result["state"], "review")
+        folder, = (self.home / "batches").iterdir()
+        folder.rename(folder.with_name("1." + folder.name.split(".", 1)[1]))
+        self.assertEqual(self.call("job", match["id"]), {"state": "expired"})
+        self.assertFalse(any((self.home / "batches").iterdir()))
+        self.assertEqual(self.call("after", data=dict(event, brief="保留字段顺序"))["count"], 1)
 
     def test_after_semantic_handoff_and_active_plan(self):
         self.publish()
         match, = self.call("route", "导出核对")
-        event = dict(delivered=True, id=match["id"], version=match["version"], result="obsolete",
-                     reason="旧版转换接口已移除")
+        event = dict(delivered=True, corrections=2, id=match["id"], version=match["version"],
+                     result="obsolete", brief="旧版转换接口已移除")
         self.assertEqual(self.call("after", data=event)["state"], "observed")
-        job = self.call("after", data=event, session="b")
-        self.assertEqual(job["state"], "review")
+        self.assertEqual(self.call("after", data=event, session="b")["count"], 1)
+        self.call("after", data=dict(event, brief="已切换至新导出器"), session="b")
+        self.plan("checking-exports")
+        job = self.call("after", data=dict(event, brief="旧格式已停用"), session="c")
+        self.assertEqual(job["state"], "deferred")
         self.assertNotIn("reason", job)
         self.assertEqual(self.call("catalog")["total"], 1)
-        self.plan("checking-exports")
-        self.assertEqual(self.call("after", data=event, session="c")["state"], "deferred")
         self.assertEqual(self.call("next")["id"], match["id"])
 
     def test_complete_event_requires_answer_and_success(self):
         self.publish()
         match, = self.call("route", "导出核对")
         signal = self.root / "signal.json"
-        data = dict(id=match["id"], version=match["version"], result="failed",
+        data = dict(id=match["id"], version=match["version"], result="failed", corrections=2,
                     reason="跨行字段被重复计数")
         signal.write_text(json.dumps(data), encoding="utf-8")
         start = dict(type="thread.started", thread_id="foreground")
@@ -375,17 +453,23 @@ class Workflow(unittest.TestCase):
             self.assertFalse((self.home / "feedback.json").exists())
         run = stream([start, answer, done])
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(run.stdout.splitlines(), ["已交付", '{"state":"observed"}'])
+        self.assertEqual(run.stdout.splitlines(), ["已交付", '{"count":1,"state":"observed"}'])
         self.assertEqual(self.call("job", match["id"])["state"], "none")
+        signal.write_bytes(b"invalid stale signal")
+        os.utime(signal, (1, 1))
+        stale = stream([start, answer, done])
+        self.assertEqual(stale.stdout.splitlines(), ["已交付", '{"state":"skip"}'])
 
     def test_host_review_receipt_survives_publish(self):
         self.publish()
         match, = self.call("route", "导出核对")
-        event = dict(delivered=True, id=match["id"], version=match["version"], result="failed",
-                     reason="引号内换行导致多计")
+        event = dict(delivered=True, corrections=2, id=match["id"], version=match["version"], result="failed",
+                     brief="引号内换行导致多计")
         self.call("after", data=event)
-        job = self.call("after", data=event, session="b")
+        self.call("after", data=dict(event, brief="空表保留表头"), session="b")
+        job = self.call("after", data=dict(event, brief="支持转义引号"), session="c")
         self.call("plan", data=[dict(id=match["id"], goal="修订计数", topics=[])])
+        self.assertEqual(self.call("next")["briefs"], ["引号内换行导致多计", "空表保留表头", "支持转义引号"])
         self.call("save", data=dict(example(), body="按逻辑记录计数。", evidence="普通和跨行样本均通过"))
         published = self.call("publish")
         receipt = self.call("job", match["id"])
@@ -401,14 +485,16 @@ from unittest.mock import patch
 import loop
 name = 'checking-exports'
 version = loop.digest(loop.encode(loop.index()[name]))
-signal = dict(delivered=True, id=name, version=version, result='failed', reason='跨行计数错误')
+signal = dict(delivered=True, corrections=2, id=name, version=version, result='failed', brief='跨行计数错误')
 with patch.object(loop, 'launch') as launch:
     assert loop.after(signal, codex=True, source='first')['state'] == 'observed'
-    job = loop.after(signal, codex=True, source='second')
+    assert loop.after(dict(signal,brief='空行处理'), codex=True, source='second')['count'] == 2
+    job = loop.after(dict(signal,brief='表头处理'), codex=True, source='third')
     assert job['state'] == 'starting'
     assert loop.after(signal, codex=True, source='third')['state'] == 'in_progress'
     launch.assert_called_once()
 def reviewer(job, old, examples, started):
+    assert examples == ['跨行计数错误','空行处理','表头处理']
     started('independent-review')
     return dict(action='revise', body='按 CSV 逻辑记录计数。', evidence='普通表和跨行表均通过')
 with patch.object(loop, 'propose', reviewer):

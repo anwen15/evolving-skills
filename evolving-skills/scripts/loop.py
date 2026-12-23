@@ -7,10 +7,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
+import batches
 from history import collect
 from background import completed_signal, propose
-from maintenance import archived, audit, current_events, maintain, restore, reviews
+from maintenance import archived, audit, current_events, maintain, restore
 from library import (
     HOME, PLAN, FEEDBACK, EVIDENCE, Router, activate, card, card_dir, check, clean,
     digest, encode, evaluate, index, make_card, matches, normalize, read, slug,
@@ -55,16 +57,17 @@ def start(items, rows):
         check(not any(i["id"] == name for i in todo), "Duplicate plan id")
         check(isinstance(keys, list) and len(keys) <= 3 and (keys or name in rows)
               and all(k in signals for k in keys), "Choose up to 3 known topics per item")
+        item = dict(id=name, goal=clean(obj["goal"]), topics=keys)
         if keys:
             check(any(signals[k]["files"] >= 2 for k in keys),
                   "Learning requires a recurring topic in at least two source files")
         else:
-            check(name in failures, "Feedback revision requires the same issue in two sessions")
-        item = dict(id=name, goal=clean(obj["goal"]), topics=keys)
-        if not keys:
             job = read(job_file(name), {})
-            if (job.get("state") == "review" and job["result"] == "failed"
-                    and job["version"] == digest(encode(rows[name]))):
+            ready = (job.get("state") in ("review", "deferred") and job["result"] == "failed"
+                     and job["version"] == digest(encode(rows[name]))
+                     and batches.location(name, job["ticket"]) is not None)
+            check(name in failures or ready, "Need repeated feedback or a sealed batch")
+            if ready:
                 item["ticket"] = job["ticket"]
         todo.append(item)
     plan = dict(base=digest(snapshot(rows)), items=todo)
@@ -85,13 +88,13 @@ def current(plan):
     return next(i for i in plan["items"] if i["id"] == pending[0])
 
 
-def feedback(rows, data, *, source=None):
+def feedback(rows, data):
     name = slug(data["id"])
     check(name in rows, "Unknown id")
     result = data["result"]
     check(result in ("hit", "miss", "wrong", "failed", "obsolete", "redundant"), "Unknown result")
     event = dict(id=name, version=digest(encode(rows[name])), result=result)
-    session = source or os.getenv("CODEX_THREAD_ID") or os.getenv("CLAUDE_CODE_SESSION_ID") or data.get("session")
+    session = os.getenv("CODEX_THREAD_ID") or os.getenv("CLAUDE_CODE_SESSION_ID") or data.get("session")
     if session:
         check(isinstance(session, str) and session.strip(), "Invalid session identifier")
         event["source"] = digest(session.strip())
@@ -112,11 +115,11 @@ def feedback(rows, data, *, source=None):
     return {"recorded": result, "attributed": "source" in event}
 
 
-def observations(rows):
+def observations(rows, events=None):
     """Count one observation per session and issue, scoped to the current revision."""
     groups = defaultdict(dict)
     issues = defaultdict(dict)
-    for event in current_events(rows):
+    for event in (current_events(rows) if events is None else events):
         name = event["id"]
         source = event["source"]
         if "probe" in event:
@@ -131,9 +134,9 @@ def observations(rows):
     return groups, failed
 
 
-def improve(rows, target=None):
+def improve(rows, target=None, events=None):
     """One routing change per run. Require distinct probes and preserve prior checks."""
-    groups, failed = observations(rows)
+    groups, failed = observations(rows, events)
     rejected = []
     for (name, result, term), cases in groups.items():
         if target and (name, result, term) != target:
@@ -168,8 +171,9 @@ def improve(rows, target=None):
         store(folder / "checks.json", cases)
         result = activate(trial)
         # Retire these observations so rollback won't immediately reapply the same change.
-        store(FEEDBACK, [e for e in read(FEEDBACK, [])
-                         if not (e["id"] == name and e.get("term") == term)])
+        if events is None:
+            store(FEEDBACK, [e for e in read(FEEDBACK, [])
+                             if not (e["id"] == name and e.get("term") == term)])
         return dict(result, adjusted=name, field=field, probes=len(probes))
     result = dict(changed=False, review=[(k, v[0]) for k, v in list(failed.items())[:5]],
                   blocked=rejected[:5])
@@ -183,38 +187,23 @@ def job_file(name):
 
 
 def record_signal(data, *, source=None):
-    """Never load skill bodies or run regressions on the foreground path."""
-    name, result = slug(data["id"]), data["result"]
-    rows = index()
-    if name not in rows or data["version"] != digest(encode(rows[name])):
-        return {"state": "stale"}
-    recorded = feedback(rows, data, source=source)
-    if not recorded["attributed"]:
+    """Foreground: count short updates, without reading the index, history or old text."""
+    session = source or os.getenv("CODEX_THREAD_ID") or os.getenv("CLAUDE_CODE_SESSION_ID") or data.get("session")
+    if not isinstance(session, str) or not session.strip():
         return {"state": "unattributed"}
-    job = dict(id=name, version=data["version"], result=result)
-    if result in ("miss", "wrong"):
-        job["term"] = normalize(data["term"])
-        groups, _ = observations(rows)
-        cases = groups.get((name, result, job["term"]), {})
-        ready = len(set(cases.values())) >= 2
-    elif result == "failed":
-        _, failed = observations(rows)
-        ready = name in failed
-    else:
-        ready = sum(e["result"] == result for e in reviews(rows)[name].values()) >= 2
-    if not ready:
-        return {"state": "observed"}
-    previous = read(job_file(name), {})
-    if (previous.get("version") == job["version"]
-            and previous.get("state") in ("starting", "running")):
-        return {"state": "in_progress", "ticket": previous["ticket"], "id": name}
-    # A semantic rewrite requires an independent host agent, not a Python heuristic.
-    job["state"] = "queued" if result in ("miss", "wrong") else "review"
+    job = batches.enqueue(data, session.strip())
+    if job["state"] not in ("queued", "review"):
+        return job
     if PLAN.exists():
         job["state"] = "deferred"
-    job["ticket"] = os.urandom(8).hex()
-    store(job_file(name), job)
+    store(job_file(job["id"]), job)
     return job
+
+
+def finish_batch(job):
+    folder = batches.location(job["id"], job["ticket"])
+    if folder:
+        batches.discard(folder)
 
 
 def launch(job):
@@ -237,7 +226,8 @@ def launch(job):
 def after(data, *, codex=False, source=None):
     check(not os.getenv("EVOLVING_SKILLS_REVIEWER"), "Nested review disabled")
     check(data.get("delivered") is True, "Deliver the task conclusion first")
-    if data["result"] == "hit":
+    corrections = data.get("corrections", 0)
+    if data["result"] == "hit" or type(corrections) is not int or corrections < 2:
         return {"state": "skip"}
     with writer():
         job = record_signal(data, source=source)
@@ -255,6 +245,8 @@ def review_job(name, ticket):
     def save(state, **fields):
         job.update(state=state, **fields)
         store(path, job)
+        if state not in ("running", "deferred"):
+            finish_batch(job)
         return job
 
     def started(thread):
@@ -272,15 +264,16 @@ def review_job(name, ticket):
             return save("stale")
         if PLAN.exists():
             return save("deferred")
-        if job["result"] == "failed":
-            examples = observations(rows)[1].get(name, [])[:1]
-        else:
-            examples = [e["reason"] for e in reviews(rows)[name].values()
-                        if e["result"] == job["result"]][-2:]
-        if not examples or (job["result"] != "failed" and len(examples) < 2):
-            return save("unchanged")
+        if not batches.location(name, ticket):
+            return save("expired")
+        try:
+            events = batches.contents(job)
+        except (OSError, ValueError, KeyError, TypeError):
+            save("failed")
+            raise
         save("running")
     try:
+        examples = [e["reason"] for e in events]
         # Do not hold the library writer lock while a separate model works.
         proposal = propose(job, old, examples, started)
         with writer(wait=True):
@@ -289,6 +282,9 @@ def review_job(name, ticket):
             rows = index()
             if rows.get(name) != old:
                 return save("stale")
+            batches.sweep()
+            if not batches.location(name, ticket):
+                return save("expired")
             if PLAN.exists():
                 return save("deferred")
             action = proposal["action"]
@@ -296,13 +292,12 @@ def review_job(name, ticket):
                 return save("unchanged")
             evidence = proposal["evidence"]
             if action == "revise" and job["result"] == "failed":
-                check(observations(rows)[1].get(name), "Evidence changed")
                 spec = dict(old, body=proposal["body"], evidence=evidence)
                 new = make_card(spec, old)
                 outcome = activate({**rows, name: new})
             elif action == "retire" and job["result"] in ("obsolete", "redundant"):
                 outcome = maintain(rows, dict(action=action, id=name, evidence=evidence,
-                                              version=digest(snapshot(rows))))
+                                              version=digest(snapshot(rows))), events=events)
             else:
                 raise ValueError("Unexpected review action")
             return save("applied" if outcome["changed"] else "unchanged",
@@ -326,15 +321,23 @@ def apply_job(name, ticket):
         elif name not in rows or job["version"] != digest(encode(rows[name])):
             job["state"] = "stale"
         else:
-            outcome = improve(rows, (name, job["result"], job["term"]))
+            events = batches.contents(job)
+            group = (name, job["result"], events[0]["term"])
+            router = Router(rows)
+            hits = [router.route(event["probe"]) for event in events]
+            valid = all(name in r if job["result"] == "wrong" else r[:1] != [name] for r in hits)
+            outcome = improve(rows, group, events) if valid else {"changed": False}
             job["state"] = "applied" if outcome["changed"] else "unchanged"
             if outcome["changed"]:
                 job["rollback"] = outcome["rollback"]
     except (OSError, ValueError, KeyError, TypeError):
         job["state"] = "failed"
         store(path, job)
+        finish_batch(job)
         raise
     store(path, job)
+    if job["state"] != "deferred":
+        finish_batch(job)
     return job
 
 
@@ -342,7 +345,9 @@ def run(args):
     cmd = args.command
     if cmd == "job":
         job = read(job_file(args.id), {"state": "none"})
-        if job["state"] in ("review", "deferred"):
+        if job["state"] in ("review", "deferred", "starting", "queued", "running"):
+            if not batches.location(args.id, job["ticket"]):
+                return {"state": "expired"}
             row = index().get(args.id)
             if not row or digest(encode(row)) != job["version"]:
                 return {"state": "stale"}
@@ -387,8 +392,13 @@ def run(args):
         if not plan or not status(plan)["next"]:
             return status(plan) if plan else {"plan": None}
         item = current(plan)
-        signals = read(EVIDENCE, {"topics": {}})["topics"]
         name = item["id"]
+        if "ticket" in item:
+            if not batches.location(name, item["ticket"]):
+                return dict(id=name, state="expired", progress=status(plan))
+            updates = batches.contents(dict(id=name, ticket=item["ticket"], version=digest(encode(rows[name]))))
+            return dict(item, progress=status(plan), existing=rows[name], briefs=[e["reason"] for e in updates])
+        signals = read(EVIDENCE, {"topics": {}})["topics"]
         _, failures = observations(rows)
         return dict(item, progress=status(plan), existing=rows.get(name),
                     signals={k: signals[k] for k in item["topics"]}, failures=failures.get(name, [])[:1])
@@ -396,6 +406,8 @@ def run(args):
         item, data = current(plan), payload()
         check(item["id"] == data["id"], "Wrong item. Use next")
         if cmd == "save":
+            check("ticket" not in item or batches.location(item["id"], item["ticket"]),
+                  "Batch expired. Skip this item")
             row = make_card(data, rows.get(item["id"]))
             report = evaluate({row["id"]: row})
             check(not report["failures"], "Local route check failed " + encode(report["failures"]))
@@ -418,6 +430,10 @@ def run(args):
         check(plan, "No open plan")
         if cmd == "publish":
             check(not status(plan)["remaining"], "Pending items remain")
+            for item in plan["items"]:
+                if "ticket" in item and "row" in item:
+                    check(batches.location(item["id"], item["ticket"]),
+                          "Batch expired. Retry and skip " + item["id"])
             updated = {**rows, **{i["id"]: i["row"] for i in plan["items"] if "row" in i}}
             check(plan["base"] == digest(snapshot(rows)) or rows == updated, "Index changed during plan")
             result = activate(updated)
@@ -426,11 +442,12 @@ def run(args):
                     continue
                 path = job_file(item["id"])
                 job = read(path, {})
-                if job.get("ticket") == item["ticket"] and job.get("state") == "review":
+                if job.get("ticket") == item["ticket"] and job.get("state") in ("review", "deferred"):
                     changed = job["version"] != digest(encode(item["row"]))
                     store(path, dict(job, state="applied" if changed else "unchanged",
                                      cases=result["cases"], rollback=plan["base"],
                                      evidence=item["evidence"]))
+                    finish_batch(job)
         else:
             result = {"cancelled": True}
         store(HOME / "last-plan.json", dict(plan, result=result))
@@ -475,6 +492,9 @@ def main():
     for cmd in ("plan", "next", "save", "skip", "publish", "cancel", "check", "feedback", "improve", "maintain"):
         sub.add_parser(cmd)
     args = parser.parse_args()
+    if next(batches.expired(time.time_ns()), None):
+        with writer():
+            batches.sweep()
     if args.command == "after":
         result = after(payload(), codex=args.codex)
     elif args.command == "on-complete":

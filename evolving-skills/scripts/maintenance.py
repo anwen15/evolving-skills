@@ -14,10 +14,10 @@ def current_events(rows):
             yield event
 
 
-def reviews(rows):
+def reviews(rows, events=None):
     """Only independent observations since the latest demonstrated benefit count."""
     signals = defaultdict(dict)
-    for event in current_events(rows):
+    for event in (current_events(rows) if events is None else events):
         name = event["id"]
         if event["result"] == "hit":
             signals.pop(name, None)
@@ -66,7 +66,7 @@ def audit(rows, offset=0, *, flagged_only=False):
                 items=[x[-1] for x in page], more=offset+len(page) < len(rows))
 
 
-def maintain(rows, data):
+def maintain(rows, data, *, events=None):
     """Apply one agent-verified edit. Preserve the previous index for rollback."""
     action, name = data["action"], slug(data["id"])
     check(action in ("trim", "merge", "retire"), "Expected trim, merge or retire")
@@ -81,7 +81,7 @@ def maintain(rows, data):
     before, after = len(body), 0
     trial = rows.copy()
     if action == "retire":
-        votes = Counter(e["result"] for e in reviews(rows)[name].values())
+        votes = Counter(e["result"] for e in reviews(rows, events)[name].values())
         check(max(votes.values(), default=0) >= 2, "Retirement needs matching evidence from two sessions")
         del trial[name]
         router = Router(trial)
@@ -107,7 +107,7 @@ def maintain(rows, data):
     record = dict(action=action, id=name, evidence=evidence, saved_chars=before-after, **result)
     if action == "merge":
         record["from"] = source
-    elif action == "retire":
+    elif action == "retire" and events is None:
         # A restored revision needs fresh observations before it can retire again.
         store(FEEDBACK, [event for event in read(FEEDBACK, [])
                          if not (event["id"] == name and event["version"] == digest(encode(old))
