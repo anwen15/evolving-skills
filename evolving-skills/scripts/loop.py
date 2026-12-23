@@ -45,6 +45,7 @@ def topics(signals, offset):
 
 def start(items, rows):
     signals = read(EVIDENCE, {"topics": {}})["topics"]
+    _, failures = observations(rows)
     check(isinstance(items, list) and 1 <= len(items) <= 32, "Plan needs 1–32 items")
     todo = []
     for obj in items:
@@ -52,6 +53,11 @@ def start(items, rows):
         check(not any(i["id"] == name for i in todo), "Duplicate plan id")
         check(isinstance(keys, list) and len(keys) <= 3 and (keys or name in rows)
               and all(k in signals for k in keys), "Choose up to 3 known topics per item")
+        if keys:
+            check(any(signals[k]["files"] >= 2 for k in keys),
+                  "Learning requires a recurring topic in at least two source files")
+        else:
+            check(name in failures, "Feedback revision requires the same issue in two sessions")
         todo.append(dict(id=name, goal=clean(obj["goal"]), topics=keys))
     plan = dict(base=digest(snapshot(rows)), items=todo)
     store(PLAN, plan)
@@ -77,6 +83,10 @@ def feedback(rows, data):
     result = data["result"]
     check(result in ("hit", "miss", "wrong", "failed"), "Unknown result")
     event = dict(id=name, version=digest(encode(rows[name])), result=result)
+    session = os.getenv("CODEX_THREAD_ID") or os.getenv("CLAUDE_CODE_SESSION_ID") or data.get("session")
+    if session:
+        check(isinstance(session, str) and session.strip(), "Invalid session identifier")
+        event["source"] = digest(session.strip())
     if result in ("wrong", "miss"):
         term = terms([data["term"]], 1)[0]
         query = normalize(clean(data["probe"], 40))
@@ -87,28 +97,44 @@ def feedback(rows, data):
         event.update(term=term, probe=query)
     elif result == "failed":
         event["reason"] = clean(data["reason"])
+        event["issue"] = normalize(clean(data.get("issue", event["reason"]), 100))
     events = read(FEEDBACK, [])
     store(FEEDBACK, (events + [event])[-500:])
-    return {"recorded": result}
+    return {"recorded": result, "attributed": "source" in event}
 
 
-def active_events(rows):
-    return [e for e in read(FEEDBACK, []) if e["id"] in rows
-            and e["version"] == digest(encode(rows[e["id"]]))]
+def observations(rows):
+    """Count one observation per session and issue, scoped to the current revision."""
+    groups = defaultdict(dict)
+    issues = defaultdict(dict)
+    for event in read(FEEDBACK, []):
+        name = event["id"]
+        source = event.get("source")
+        if not source or name not in rows or event["version"] != digest(encode(rows[name])):
+            continue
+        if "probe" in event:
+            groups[name, event["result"], event["term"]][source] = event["probe"]
+        elif "reason" in event:
+            issues[name, event["issue"]][source] = event["reason"]
+    failed = defaultdict(list)
+    for (name, issue), cases in issues.items():
+        if len(cases) >= 2:
+            failed[name].append(dict(issue=issue, sessions=len(cases),
+                                     examples=list(cases.values())[-2:]))
+    return groups, failed
 
 
 def improve(rows):
     """One routing change per run. Require distinct probes and preserve prior checks."""
-    groups = defaultdict(set)
-    failed = {}
-    for event in active_events(rows):
-        if "probe" in event:
-            groups[event["id"], event["result"], event["term"]].add(event["probe"])
-        if "reason" in event:
-            failed[event["id"]] = event["reason"]
+    groups, failed = observations(rows)
     rejected = []
-    for (name, result, term), probes in groups.items():
+    for (name, result, term), cases in groups.items():
+        probes = set(cases.values())
         if len(probes) < 2 or name in failed:
+            continue
+        opposite = "wrong" if result == "miss" else "miss"
+        if (name, opposite, term) in groups:
+            rejected.append(name)
             continue
         field, polarity = ("keys", "yes") if result == "miss" else ("exclude", "no")
         row = rows[name]
@@ -136,7 +162,8 @@ def improve(rows):
         store(FEEDBACK, [e for e in read(FEEDBACK, [])
                          if not (e["id"] == name and e.get("term") == term)])
         return dict(result, adjusted=name, field=field, probes=len(probes))
-    return dict(changed=False, review=list(failed.items())[:5], blocked=rejected[:5])
+    return dict(changed=False, review=[(k, v[0]) for k, v in list(failed.items())[:5]],
+                blocked=rejected[:5])
 
 
 def run(args):
@@ -175,9 +202,9 @@ def run(args):
         item = current(plan)
         signals = read(EVIDENCE, {"topics": {}})["topics"]
         name = item["id"]
-        reasons = [e["reason"] for e in active_events(rows) if "reason" in e and e["id"] == name]
+        _, failures = observations(rows)
         return dict(item, progress=status(plan), existing=rows.get(name),
-                    signals={k: signals[k] for k in item["topics"]}, failures=reasons[-3:])
+                    signals={k: signals[k] for k in item["topics"]}, failures=failures.get(name, [])[:1])
     if cmd in ("save", "skip"):
         item, data = current(plan), payload()
         check(item["id"] == data["id"], "Wrong item. Use next")

@@ -1,4 +1,4 @@
 interface:
   display_name: "个人技能库"
-  short_description: "把常用做法整理成技能，遇到相似任务时按需调用，再根据结果改进"
+  short_description: "单 Agent 渐进式加载技能，依据跨会话反馈实现 RSI 自主进化"
   default_prompt: "用 $evolving-skills 看看我平时怎么完成任务，把值得复用的流程列成清单，再逐个写成技能，验证后加入本地技能库。"
