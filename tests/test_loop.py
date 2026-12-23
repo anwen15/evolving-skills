@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "evolving-skills" / "scripts"
@@ -106,7 +107,9 @@ class Workflow(unittest.TestCase):
         self.call("skip", data={"id": "second", "reason": "证据不足"})
         result = self.call("publish")
         self.assertEqual(result["count"], 1)
-        self.assertEqual(self.call("route", "导出核对"), [{"id": a["id"], "summary": a["summary"]}])
+        match, = self.call("route", "导出核对")
+        self.assertEqual((match["id"], match["summary"]), (a["id"], a["summary"]))
+        self.assertIn("version", match)
         self.assertNotIn(a["steps"][0], (self.home / "index.jsonl").read_text("utf-8"))
         self.assertIn(a["steps"][0], self.call("load", a["id"]))
         self.call("rollback", result["rollback"])
@@ -208,6 +211,100 @@ class Workflow(unittest.TestCase):
         self.call("feedback", data=miss, session="session-b")
         self.assertFalse(self.call("improve")["changed"])
 
+    def maintenance(self, action, **opts):
+        return dict(id="checking-exports", action=action, version=self.call("audit")["version"],
+                    evidence=["两列样本的条数一致", "空表样本仍保留字段顺序"], **opts)
+
+    def test_free_text_trim_and_stale_audit(self):
+        self.plan("checking-exports")
+        obj = example()
+        for field in ("steps", "verify", "limits"):
+            del obj[field]
+        obj["body"] = "旧版 v1.2 要求逐列检查。\n核对行数。\n核对行数。\n检查字段顺序并保留空表表头。"
+        self.call("save", data=obj)
+        self.call("publish")
+        review = self.call("improve")["audit"]
+        self.assertEqual(set(review["items"][0]["flags"]), {"version-specific", "repeated-line"})
+        change = self.maintenance("trim", body="核对行数和字段顺序，空表保留表头。")
+        self.call("maintain", data=dict(change, evidence=["相同"]*2), error=True)
+        self.call("maintain", data=dict(change, body="重复"*100), error=True)
+        self.call("maintain", data=dict(change, keys=["无关短语", "错误规则"]), error=True)
+        self.assertEqual(review["version"], self.call("audit")["version"])
+        result = self.call("maintain", data=change)
+        self.assertGreater(result["saved_chars"], 0)
+        self.assertEqual(result["cases"], 4)
+        self.assertIn("Stale", self.call("maintain", data=change, error=True))
+        self.assertNotIn("v1.2", self.call("load", obj["id"]))
+        self.call("rollback", result["rollback"])
+        self.assertIn("v1.2", self.call("load", obj["id"]))
+
+    def publish_pair(self):
+        self.plan("checking-exports", "checking-headers")
+        self.call("save", data=example())
+        self.call("save", data=dict(example("checking-headers"), keys=["表头核对", "字段校验"],
+                                    yes=["做表头核对", "开始字段校验"], no=["编辑表头"]))
+        self.call("publish")
+
+    def test_merge_inherits_both_route_suites_and_rollback(self):
+        self.publish_pair()
+        review = self.call("audit")
+        self.assertTrue(any("compare" in i for i in review["items"]))
+        change = self.maintenance("merge", body="核对行数和表头字段。")
+        change["from"] = "checking-headers"
+        self.call("maintain", data=dict(change, keys=example()["keys"]), error=True)
+        self.assertEqual(self.call("catalog")["total"], 2)
+        result = self.call("maintain", data=change)
+        self.assertEqual((result["count"], result["cases"]), (1, 7))
+        self.assertEqual(self.call("route", "开始字段校验")[0]["id"], change["id"])
+        self.call("rollback", result["rollback"])
+        self.assertEqual(self.call("route", "开始字段校验")[0]["id"], change["from"])
+
+    def test_retirement_requires_independent_evidence_and_restore_is_selective(self):
+        self.publish_pair()
+        change = self.maintenance("retire")
+        event = dict(id=change["id"], result="redundant", reason="去掉提示后仍通过导出核对")
+        for _ in range(2):
+            self.call("feedback", data=event)
+        self.call("maintain", data=change, error=True)
+        self.call("feedback", data=event, session="b")
+        self.call("feedback", data=dict(id=change["id"], result="hit"), session="c")
+        self.call("maintain", data=change, error=True)
+        for session in ("d", "e"):
+            self.call("feedback", data=event, session=session)
+        result = self.call("maintain", data=change)
+        self.assertEqual(self.call("route", "请做导出核对"), [])
+        self.call("load", change["id"], error=True)
+        edit = self.maintenance("trim", body="检查表头顺序。")
+        edit["id"] = "checking-headers"
+        self.call("maintain", data=edit)
+        self.call("restore", change["id"], result["rollback"])
+        self.assertIn("检查表头顺序", self.call("load", edit["id"]))
+        self.assertEqual(self.call("catalog")["total"], 2)
+        self.call("restore", change["id"], result["rollback"], error=True)
+        self.call("maintain", data=self.maintenance("retire"), error=True)
+
+    def test_retire_blocks_unintended_alternate_route(self):
+        self.plan("checking-exports", "checking-table")
+        self.call("save", data=example())
+        self.call("save", data=dict(example("checking-table"), keys=["导出"],
+                                    yes=["导出结果", "检查导出数据"], no=["查看库存"]))
+        self.call("publish")
+        change = self.maintenance("retire")
+        for session in ("a", "b"):
+            self.call("feedback", session=session, data=dict(
+                id=change["id"], result="obsolete", reason="旧版导出器已移除"))
+        self.assertIn("take over", self.call("maintain", data=change, error=True))
+        self.assertEqual(self.call("catalog")["total"], 2)
+
+    def test_audit_is_bounded_and_active_plan_blocks_maintenance(self):
+        self.publish()
+        change = self.maintenance("trim", body="核对条数与字段。")
+        self.plan("checking-exports")
+        self.call("maintain", data=change, error=True)
+        self.assertEqual(self.call("next")["id"], change["id"])
+        self.call("cancel")
+        self.assertEqual(self.call("audit", "--offset", "3")["items"], [])
+
     def test_large_library_caps_hits_and_matches_words(self):
         rows = {str(n): dict(keys=["pdf", f"job{n}"], exclude=["忽略"]) for n in range(10000)}
         router = Router(rows)
@@ -215,6 +312,46 @@ class Workflow(unittest.TestCase):
         self.assertEqual(len(router.route("PDF")), 3)
         self.assertEqual(router.route("pdfs"), [])
         self.assertEqual(router.route("忽略 PDF"), [])
+
+    def test_after_delivery_only_and_async_route_update(self):
+        self.publish()
+        match, = self.call("route", "导出核对")
+        event = dict(id=match["id"], version=match["version"], result="miss",
+                     term="导出对账", probe="做一次导出对账")
+        self.call("after", data=event, error=True)
+        self.assertFalse((self.home / "feedback.json").exists())
+        event["delivered"] = True
+        self.assertEqual(self.call("after", data=dict(event, result="hit"))["state"], "skip")
+        self.assertFalse((self.home / "feedback.json").exists())
+        self.assertEqual(self.call("after", data=event)["state"], "observed")
+        self.assertEqual(self.call("job", match["id"])["state"], "none")
+        job = self.call("after", data=dict(event, probe="请做导出对账"), session="b")
+        self.assertEqual(job["state"], "queued")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            status = self.call("job", match["id"])
+            if status["state"] != "queued":
+                break
+            time.sleep(0.05)
+        self.assertEqual(status["state"], "applied")
+        self.assertEqual(self.call("route", "导出对账")[0]["id"], match["id"])
+        self.assertEqual(self.call("after", data=event)["state"], "stale")
+        self.call("rollback", status["rollback"])
+        self.assertEqual(self.call("route", "导出对账"), [])
+
+    def test_after_semantic_handoff_and_active_plan(self):
+        self.publish()
+        match, = self.call("route", "导出核对")
+        event = dict(delivered=True, id=match["id"], version=match["version"], result="obsolete",
+                     reason="旧版转换接口已移除")
+        self.assertEqual(self.call("after", data=event)["state"], "observed")
+        job = self.call("after", data=event, session="b")
+        self.assertEqual(job["state"], "review")
+        self.assertNotIn("reason", job)
+        self.assertEqual(self.call("catalog")["total"], 1)
+        self.plan("checking-exports")
+        self.assertEqual(self.call("after", data=event, session="c")["state"], "deferred")
+        self.assertEqual(self.call("next")["id"], match["id"])
 
 
 if __name__ == "__main__":

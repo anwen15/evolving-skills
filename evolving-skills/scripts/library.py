@@ -107,23 +107,32 @@ def card(row):
     return body, tests
 
 
-def make_card(data, old=None):
+def make_card(data, old=None, merged=None):
     name = slug(data["id"])
     summary = clean(data["summary"], 100)
-    keys = terms(data["keys"], 2)
+    keys = terms(data["keys"], 1)
     exclude = terms(data.get("exclude", []), 0, 8)
     check(not set(keys) & set(exclude), "Conflicting triggers")
     body = f"---\nname: {name}\ndescription: {json.dumps(summary, ensure_ascii=False)}\n---\n"
-    for field, label, minimum in [("steps", "操作", 2), ("verify", "验收", 1), ("limits", "边界", 1)]:
-        lines = data[field]
-        check(isinstance(lines, list) and minimum <= len(lines) <= 6, f"Invalid {field}")
-        body += f"\n## {label}\n" + "".join(f"- {clean(s, 180)}\n" for s in lines)
+    if "body" in data:
+        text = data["body"]
+        check(isinstance(text, str) and text.strip(), "Expected a nonempty skill body")
+        lines = [clean(line, 1600) if line.strip() else "" for line in text.strip().splitlines()]
+        body += "\n" + "\n".join(lines) + "\n"
+    else:
+        # Older plans can still submit structured steps.
+        for field, label, minimum in [("steps", "操作", 2), ("verify", "验收", 1), ("limits", "边界", 1)]:
+            lines = data[field]
+            check(isinstance(lines, list) and minimum <= len(lines) <= 6, f"Invalid {field}")
+            body += f"\n## {label}\n" + "".join(f"- {clean(s, 180)}\n" for s in lines)
     check(len(body) <= 1600, "Card exceeds 1600 characters. Narrow its scope")
-    tests = {"yes": terms(data["yes"], 2, 5), "no": terms(data["no"], 1, 5)}
+    tests = {"yes": terms(data.get("yes", []), 0 if old else 2, 5),
+             "no": terms(data.get("no", []), 0 if old else 1, 5)}
     if old:
-        previous = card(old)[1]
-        for polarity in tests:
-            tests[polarity] = sorted(set(tests[polarity]) | set(previous[polarity]))
+        for source in [old, merged] if merged else [old]:
+            previous = card(source)[1]
+            for polarity in tests:
+                tests[polarity] = sorted(set(tests[polarity]) | set(previous[polarity]))
         check(clean(data.get("evidence", ""), 180), "Provide task-level verification evidence")
     rev = digest(body + encode(tests))
     row = dict(id=name, summary=summary, keys=keys, exclude=exclude, rev=rev)

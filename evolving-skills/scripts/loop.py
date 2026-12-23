@@ -5,10 +5,11 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import re
+import subprocess
 import sys
 
 from history import collect
+from maintenance import archived, audit, current_events, maintain, restore, reviews
 from library import (
     HOME, PLAN, FEEDBACK, EVIDENCE, Router, activate, card, card_dir, check, clean,
     digest, encode, evaluate, index, make_card, matches, normalize, read, slug,
@@ -17,16 +18,16 @@ from library import (
 
 
 @contextmanager
-def writer():
+def writer(wait=False):
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (HOME / "write.lock").open("a+b") as lock:
         if os.name == "nt":
             import msvcrt
             lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield  # Closing the file releases the lock even on process exit.
 
 
@@ -81,7 +82,7 @@ def feedback(rows, data):
     name = slug(data["id"])
     check(name in rows, "Unknown id")
     result = data["result"]
-    check(result in ("hit", "miss", "wrong", "failed"), "Unknown result")
+    check(result in ("hit", "miss", "wrong", "failed", "obsolete", "redundant"), "Unknown result")
     event = dict(id=name, version=digest(encode(rows[name])), result=result)
     session = os.getenv("CODEX_THREAD_ID") or os.getenv("CLAUDE_CODE_SESSION_ID") or data.get("session")
     if session:
@@ -95,8 +96,9 @@ def feedback(rows, data):
         check(name in hits if result == "wrong" else hits[:1] != [name],
               "Feedback contradicts current routing")
         event.update(term=term, probe=query)
-    elif result == "failed":
+    elif result in ("failed", "obsolete", "redundant"):
         event["reason"] = clean(data["reason"])
+    if result == "failed":
         event["issue"] = normalize(clean(data.get("issue", event["reason"]), 100))
     events = read(FEEDBACK, [])
     store(FEEDBACK, (events + [event])[-500:])
@@ -107,14 +109,12 @@ def observations(rows):
     """Count one observation per session and issue, scoped to the current revision."""
     groups = defaultdict(dict)
     issues = defaultdict(dict)
-    for event in read(FEEDBACK, []):
+    for event in current_events(rows):
         name = event["id"]
-        source = event.get("source")
-        if not source or name not in rows or event["version"] != digest(encode(rows[name])):
-            continue
+        source = event["source"]
         if "probe" in event:
             groups[name, event["result"], event["term"]][source] = event["probe"]
-        elif "reason" in event:
+        elif event["result"] == "failed":
             issues[name, event["issue"]][source] = event["reason"]
     failed = defaultdict(list)
     for (name, issue), cases in issues.items():
@@ -124,11 +124,13 @@ def observations(rows):
     return groups, failed
 
 
-def improve(rows):
+def improve(rows, target=None):
     """One routing change per run. Require distinct probes and preserve prior checks."""
     groups, failed = observations(rows)
     rejected = []
     for (name, result, term), cases in groups.items():
+        if target and (name, result, term) != target:
+            continue
         probes = set(cases.values())
         if len(probes) < 2 or name in failed:
             continue
@@ -162,22 +164,120 @@ def improve(rows):
         store(FEEDBACK, [e for e in read(FEEDBACK, [])
                          if not (e["id"] == name and e.get("term") == term)])
         return dict(result, adjusted=name, field=field, probes=len(probes))
-    return dict(changed=False, review=[(k, v[0]) for k, v in list(failed.items())[:5]],
-                blocked=rejected[:5])
+    result = dict(changed=False, review=[(k, v[0]) for k, v in list(failed.items())[:5]],
+                  blocked=rejected[:5])
+    if not target and not failed and not rejected:
+        result["audit"] = audit(rows, flagged_only=True)
+    return result
+
+
+def job_file(name):
+    return HOME / "jobs" / (slug(name) + ".json")
+
+
+def record_signal(data):
+    """Never load skill bodies or run regressions on the foreground path."""
+    name, result = slug(data["id"]), data["result"]
+    rows = index()
+    if name not in rows or data["version"] != digest(encode(rows[name])):
+        return {"state": "stale"}
+    recorded = feedback(rows, data)
+    if not recorded["attributed"]:
+        return {"state": "unattributed"}
+    job = dict(id=name, version=data["version"], result=result)
+    if result in ("miss", "wrong"):
+        job["term"] = normalize(data["term"])
+        groups, _ = observations(rows)
+        cases = groups.get((name, result, job["term"]), {})
+        ready = len(set(cases.values())) >= 2
+    elif result == "failed":
+        _, failed = observations(rows)
+        ready = name in failed
+    else:
+        ready = sum(e["result"] == result for e in reviews(rows)[name].values()) >= 2
+    if not ready:
+        return {"state": "observed"}
+    # A semantic rewrite requires an independent host agent, not a Python heuristic.
+    job["state"] = "queued" if result in ("miss", "wrong") else "review"
+    if PLAN.exists():
+        job["state"] = "deferred"
+    job["ticket"] = os.urandom(8).hex()
+    store(job_file(name), job)
+    return job
+
+
+def launch(job):
+    kwargs = ({"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+              if os.name == "nt" else {"start_new_session": True})
+    try:
+        subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "_apply",
+                          job["id"], job["ticket"]], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+    except OSError:
+        # The feedback is already durable. A later maintenance pass can retry it.
+        job["state"] = "deferred"
+        with writer():
+            path = job_file(job["id"])
+            if read(path, {}).get("ticket") == job["ticket"]:
+                store(path, job)
+
+
+def after(data):
+    check(data.get("delivered") is True, "Deliver the task conclusion first")
+    if data["result"] == "hit":
+        return {"state": "skip"}
+    with writer():
+        job = record_signal(data)
+    if job["state"] == "queued":
+        launch(job)
+    return job
+
+
+def apply_job(name, ticket):
+    path = job_file(name)
+    job = read(path, {})
+    if job.get("ticket") != ticket or job.get("state") != "queued":
+        return {"state": "superseded"}
+    try:
+        rows = index()
+        if PLAN.exists():
+            job["state"] = "deferred"
+        elif name not in rows or job["version"] != digest(encode(rows[name])):
+            job["state"] = "stale"
+        else:
+            outcome = improve(rows, (name, job["result"], job["term"]))
+            job["state"] = "applied" if outcome["changed"] else "unchanged"
+            if outcome["changed"]:
+                job["rollback"] = outcome["rollback"]
+    except (OSError, ValueError, KeyError, TypeError):
+        job["state"] = "failed"
+        store(path, job)
+        raise
+    store(path, job)
+    return job
 
 
 def run(args):
     cmd = args.command
+    if cmd == "job":
+        job = read(job_file(args.id), {"state": "none"})
+        if job["state"] in ("review", "deferred"):
+            row = index().get(args.id)
+            if not row or digest(encode(row)) != job["version"]:
+                return {"state": "stale"}
+        return job
+    if cmd == "_apply":
+        return apply_job(args.id, args.ticket)
     if cmd == "route":
         rows = index()
         names = Router(rows).route(args.query)
-        return [dict(id=k, summary=rows[k]["summary"]) for k in names]
+        return [dict(id=k, summary=rows[k]["summary"], version=digest(encode(rows[k]))) for k in names]
     if cmd == "load":
         rows = index()
         check(args.id in rows, "Unknown id")
         return card(rows[args.id])[0]
     plan = read(PLAN)
-    if cmd in ("scan", "plan", "improve", "rollback"):
+    if cmd in ("scan", "plan", "improve", "rollback", "maintain", "restore"):
         check(not plan, "Resume existing plan with next, publish or cancel")
     if cmd in ("scan", "sample"):
         check(1 <= args.limit <= 10000, "Choose 1–10000 files")
@@ -190,6 +290,12 @@ def run(args):
         check(EVIDENCE.exists(), "Scan first")
         return topics(read(EVIDENCE), max(0, args.offset))
     rows = index()
+    if cmd == "audit":
+        return audit(rows, max(0, args.offset))
+    if cmd == "maintain":
+        return maintain(rows, payload())
+    if cmd == "restore":
+        return restore(rows, args.id, args.version)
     if cmd == "catalog":
         offset = max(0, args.offset)
         return dict(total=len(rows), items=[dict(id=k, summary=rows[k]["summary"])
@@ -246,10 +352,7 @@ def run(args):
     if cmd == "improve":
         return improve(rows)
     if cmd == "rollback":
-        check(re.fullmatch("[0-9a-f]{24}", args.version), "Invalid snapshot id")
-        path = HOME / "history" / (args.version + ".jsonl")
-        check(path.is_file() and digest(path.read_text("utf-8")) == args.version, "Invalid snapshot")
-        return activate(index(path))
+        return activate(archived(args.version))
 
 
 def main():
@@ -263,19 +366,28 @@ def main():
         if cmd == "sample":
             scan.add_argument("topic")
             scan.add_argument("--offset", type=int, default=0)
-    for cmd in ("topics", "catalog"):
+    for cmd in ("topics", "catalog", "audit"):
         sub.add_parser(cmd).add_argument("--offset", type=int, default=0)
     sub.add_parser("route").add_argument("query")
-    for cmd in ("load", "retry"):
+    sub.add_parser("after")
+    worker = sub.add_parser("_apply")
+    worker.add_argument("id")
+    worker.add_argument("ticket")
+    for cmd in ("load", "retry", "job"):
         sub.add_parser(cmd).add_argument("id")
     sub.add_parser("rollback").add_argument("version")
-    for cmd in ("plan", "next", "save", "skip", "publish", "cancel", "check", "feedback", "improve"):
+    recover = sub.add_parser("restore")
+    recover.add_argument("id")
+    recover.add_argument("version")
+    for cmd in ("plan", "next", "save", "skip", "publish", "cancel", "check", "feedback", "improve", "maintain"):
         sub.add_parser(cmd)
     args = parser.parse_args()
-    if args.command in ("next", "topics", "route", "load", "check", "sample", "catalog"):
+    if args.command == "after":
+        result = after(payload())
+    elif args.command in ("next", "topics", "route", "load", "check", "sample", "catalog", "audit", "job"):
         result = run(args)
     else:
-        with writer():
+        with writer(wait=args.command == "_apply"):
             result = run(args)
     print(result if isinstance(result, str) else encode(result))
     if args.command == "check" and result["failures"]:
