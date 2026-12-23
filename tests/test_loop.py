@@ -353,6 +353,78 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.call("after", data=event, session="c")["state"], "deferred")
         self.assertEqual(self.call("next")["id"], match["id"])
 
+    def test_complete_event_requires_answer_and_success(self):
+        self.publish()
+        match, = self.call("route", "导出核对")
+        signal = self.root / "signal.json"
+        data = dict(id=match["id"], version=match["version"], result="failed",
+                    reason="跨行字段被重复计数")
+        signal.write_text(json.dumps(data), encoding="utf-8")
+        start = dict(type="thread.started", thread_id="foreground")
+        answer = dict(type="item.completed", item=dict(type="agent_message", text="已交付"))
+        done = dict(type="turn.completed")
+
+        def stream(events):
+            return subprocess.run([sys.executable, str(SCRIPTS / "loop.py"), "on-complete", str(signal)],
+                                  input="".join(json.dumps(e)+"\n" for e in events),
+                                  text=True, encoding="utf-8", capture_output=True,
+                                  env={**os.environ, "EVOLVING_SKILLS_HOME": str(self.home)})
+
+        for events in ([start, answer], [start, done], [start, answer, dict(type="turn.failed")]):
+            self.assertNotEqual(stream(events).returncode, 0)
+            self.assertFalse((self.home / "feedback.json").exists())
+        run = stream([start, answer, done])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.splitlines(), ["已交付", '{"state":"observed"}'])
+        self.assertEqual(self.call("job", match["id"])["state"], "none")
+
+    def test_host_review_receipt_survives_publish(self):
+        self.publish()
+        match, = self.call("route", "导出核对")
+        event = dict(delivered=True, id=match["id"], version=match["version"], result="failed",
+                     reason="引号内换行导致多计")
+        self.call("after", data=event)
+        job = self.call("after", data=event, session="b")
+        self.call("plan", data=[dict(id=match["id"], goal="修订计数", topics=[])])
+        self.call("save", data=dict(example(), body="按逻辑记录计数。", evidence="普通和跨行样本均通过"))
+        published = self.call("publish")
+        receipt = self.call("job", match["id"])
+        self.assertEqual(receipt["state"], "applied")
+        self.assertEqual(receipt["ticket"], job["ticket"])
+        self.assertEqual(receipt["rollback"], published["rollback"])
+
+    def test_background_agent_proposal_is_ticket_scoped(self):
+        self.publish()
+        # Run in a fresh interpreter so globals and all writes use the temporary library.
+        code = """
+from unittest.mock import patch
+import loop
+name = 'checking-exports'
+version = loop.digest(loop.encode(loop.index()[name]))
+signal = dict(delivered=True, id=name, version=version, result='failed', reason='跨行计数错误')
+with patch.object(loop, 'launch') as launch:
+    assert loop.after(signal, codex=True, source='first')['state'] == 'observed'
+    job = loop.after(signal, codex=True, source='second')
+    assert job['state'] == 'starting'
+    assert loop.after(signal, codex=True, source='third')['state'] == 'in_progress'
+    launch.assert_called_once()
+def reviewer(job, old, examples, started):
+    started('independent-review')
+    return dict(action='revise', body='按 CSV 逻辑记录计数。', evidence='普通表和跨行表均通过')
+with patch.object(loop, 'propose', reviewer):
+    assert loop.review_job(name, 'bad')['state'] == 'superseded'
+    result = loop.review_job(name, job['ticket'])
+    assert result['state'] == 'applied' and result['cases'] == 4
+"""
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8",
+                                cwd=SCRIPTS, env={**os.environ, "EVOLVING_SKILLS_HOME": str(self.home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        job = self.call("job", "checking-exports")
+        self.assertEqual(job["thread"], "independent-review")
+        self.assertIn("逻辑记录", self.call("load", "checking-exports"))
+        self.call("rollback", job["rollback"])
+        self.assertNotIn("逻辑记录", self.call("load", "checking-exports"))
+
 
 if __name__ == "__main__":
     unittest.main()

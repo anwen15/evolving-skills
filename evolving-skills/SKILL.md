@@ -9,7 +9,7 @@ description: 从 Codex 和 Claude Code 工作记录提炼个人技能。单 Agen
 
 同一个 Agent 规划、执行和验收。用脱敏短语执行 `loop route "任务"`，从最多三条摘要中选一条，保留 id 和 version，用 `loop load ID` 读取正文。无匹配就直接处理。
 
-**先完成任务、验收并向用户交付结论，再考虑学习。** 正常成功、临时偏好、偶发故障直接结束。只有可复用的错配、流程缺陷或过时、冗余证据才按[交付后处理](references/improve.md)提交。前台不等评估、不改技能。
+**先完成任务、验收并向用户交付结论，再考虑学习。** 正常成功、临时偏好、偶发故障直接结束。有复用价值的信号按[交付后处理](references/improve.md)提交。已获后台 Agent 授权且有 Codex CLI 时优先用 `loop after --codex`。前台不等待评审。
 
 ## 用户要求学习或维护时
 

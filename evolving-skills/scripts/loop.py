@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from history import collect
+from background import completed_signal, propose
 from maintenance import archived, audit, current_events, maintain, restore, reviews
 from library import (
     HOME, PLAN, FEEDBACK, EVIDENCE, Router, activate, card, card_dir, check, clean,
@@ -59,7 +60,13 @@ def start(items, rows):
                   "Learning requires a recurring topic in at least two source files")
         else:
             check(name in failures, "Feedback revision requires the same issue in two sessions")
-        todo.append(dict(id=name, goal=clean(obj["goal"]), topics=keys))
+        item = dict(id=name, goal=clean(obj["goal"]), topics=keys)
+        if not keys:
+            job = read(job_file(name), {})
+            if (job.get("state") == "review" and job["result"] == "failed"
+                    and job["version"] == digest(encode(rows[name]))):
+                item["ticket"] = job["ticket"]
+        todo.append(item)
     plan = dict(base=digest(snapshot(rows)), items=todo)
     store(PLAN, plan)
     return status(plan)
@@ -78,13 +85,13 @@ def current(plan):
     return next(i for i in plan["items"] if i["id"] == pending[0])
 
 
-def feedback(rows, data):
+def feedback(rows, data, *, source=None):
     name = slug(data["id"])
     check(name in rows, "Unknown id")
     result = data["result"]
     check(result in ("hit", "miss", "wrong", "failed", "obsolete", "redundant"), "Unknown result")
     event = dict(id=name, version=digest(encode(rows[name])), result=result)
-    session = os.getenv("CODEX_THREAD_ID") or os.getenv("CLAUDE_CODE_SESSION_ID") or data.get("session")
+    session = source or os.getenv("CODEX_THREAD_ID") or os.getenv("CLAUDE_CODE_SESSION_ID") or data.get("session")
     if session:
         check(isinstance(session, str) and session.strip(), "Invalid session identifier")
         event["source"] = digest(session.strip())
@@ -175,13 +182,13 @@ def job_file(name):
     return HOME / "jobs" / (slug(name) + ".json")
 
 
-def record_signal(data):
+def record_signal(data, *, source=None):
     """Never load skill bodies or run regressions on the foreground path."""
     name, result = slug(data["id"]), data["result"]
     rows = index()
     if name not in rows or data["version"] != digest(encode(rows[name])):
         return {"state": "stale"}
-    recorded = feedback(rows, data)
+    recorded = feedback(rows, data, source=source)
     if not recorded["attributed"]:
         return {"state": "unattributed"}
     job = dict(id=name, version=data["version"], result=result)
@@ -197,6 +204,10 @@ def record_signal(data):
         ready = sum(e["result"] == result for e in reviews(rows)[name].values()) >= 2
     if not ready:
         return {"state": "observed"}
+    previous = read(job_file(name), {})
+    if (previous.get("version") == job["version"]
+            and previous.get("state") in ("starting", "running")):
+        return {"state": "in_progress", "ticket": previous["ticket"], "id": name}
     # A semantic rewrite requires an independent host agent, not a Python heuristic.
     job["state"] = "queued" if result in ("miss", "wrong") else "review"
     if PLAN.exists():
@@ -210,7 +221,8 @@ def launch(job):
     kwargs = ({"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
               if os.name == "nt" else {"start_new_session": True})
     try:
-        subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "_apply",
+        command = "_review" if job["state"] == "starting" else "_apply"
+        subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), command,
                           job["id"], job["ticket"]], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
     except OSError:
@@ -222,15 +234,84 @@ def launch(job):
                 store(path, job)
 
 
-def after(data):
+def after(data, *, codex=False, source=None):
+    check(not os.getenv("EVOLVING_SKILLS_REVIEWER"), "Nested review disabled")
     check(data.get("delivered") is True, "Deliver the task conclusion first")
     if data["result"] == "hit":
         return {"state": "skip"}
     with writer():
-        job = record_signal(data)
-    if job["state"] == "queued":
+        job = record_signal(data, source=source)
+        if codex and job["state"] == "review":
+            job["state"] = "starting"
+            store(job_file(job["id"]), job)
+    if job["state"] in ("queued", "starting"):
         launch(job)
     return job
+
+
+def review_job(name, ticket):
+    path = job_file(name)
+
+    def save(state, **fields):
+        job.update(state=state, **fields)
+        store(path, job)
+        return job
+
+    def started(thread):
+        with writer(wait=True):
+            if read(path, {}).get("ticket") == ticket:
+                save("running", thread=thread)
+
+    with writer(wait=True):
+        job = read(path, {})
+        if job.get("ticket") != ticket or job.get("state") != "starting":
+            return {"state": "superseded"}
+        rows = index()
+        old = rows.get(name)
+        if not old or job["version"] != digest(encode(old)):
+            return save("stale")
+        if PLAN.exists():
+            return save("deferred")
+        if job["result"] == "failed":
+            examples = observations(rows)[1].get(name, [])[:1]
+        else:
+            examples = [e["reason"] for e in reviews(rows)[name].values()
+                        if e["result"] == job["result"]][-2:]
+        if not examples or (job["result"] != "failed" and len(examples) < 2):
+            return save("unchanged")
+        save("running")
+    try:
+        # Do not hold the library writer lock while a separate model works.
+        proposal = propose(job, old, examples, started)
+        with writer(wait=True):
+            if read(path, {}).get("ticket") != ticket:
+                return {"state": "superseded"}
+            rows = index()
+            if rows.get(name) != old:
+                return save("stale")
+            if PLAN.exists():
+                return save("deferred")
+            action = proposal["action"]
+            if action == "keep":
+                return save("unchanged")
+            evidence = proposal["evidence"]
+            if action == "revise" and job["result"] == "failed":
+                check(observations(rows)[1].get(name), "Evidence changed")
+                spec = dict(old, body=proposal["body"], evidence=evidence)
+                new = make_card(spec, old)
+                outcome = activate({**rows, name: new})
+            elif action == "retire" and job["result"] in ("obsolete", "redundant"):
+                outcome = maintain(rows, dict(action=action, id=name, evidence=evidence,
+                                              version=digest(snapshot(rows))))
+            else:
+                raise ValueError("Unexpected review action")
+            return save("applied" if outcome["changed"] else "unchanged",
+                        rollback=outcome["rollback"], cases=outcome["cases"], evidence=evidence)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError) as exc:
+        with writer(wait=True):
+            if read(path, {}).get("ticket") == ticket:
+                save("failed", error=type(exc).__name__)
+        raise
 
 
 def apply_job(name, ticket):
@@ -340,6 +421,16 @@ def run(args):
             updated = {**rows, **{i["id"]: i["row"] for i in plan["items"] if "row" in i}}
             check(plan["base"] == digest(snapshot(rows)) or rows == updated, "Index changed during plan")
             result = activate(updated)
+            for item in plan["items"]:
+                if "ticket" not in item or "row" not in item:
+                    continue
+                path = job_file(item["id"])
+                job = read(path, {})
+                if job.get("ticket") == item["ticket"] and job.get("state") == "review":
+                    changed = job["version"] != digest(encode(item["row"]))
+                    store(path, dict(job, state="applied" if changed else "unchanged",
+                                     cases=result["cases"], rollback=plan["base"],
+                                     evidence=item["evidence"]))
         else:
             result = {"cancelled": True}
         store(HOME / "last-plan.json", dict(plan, result=result))
@@ -369,10 +460,12 @@ def main():
     for cmd in ("topics", "catalog", "audit"):
         sub.add_parser(cmd).add_argument("--offset", type=int, default=0)
     sub.add_parser("route").add_argument("query")
-    sub.add_parser("after")
-    worker = sub.add_parser("_apply")
-    worker.add_argument("id")
-    worker.add_argument("ticket")
+    sub.add_parser("after").add_argument("--codex", action="store_true")
+    sub.add_parser("on-complete").add_argument("signal", type=Path)
+    for command in ("_apply", "_review"):
+        worker = sub.add_parser(command)
+        worker.add_argument("id")
+        worker.add_argument("ticket")
     for cmd in ("load", "retry", "job"):
         sub.add_parser(cmd).add_argument("id")
     sub.add_parser("rollback").add_argument("version")
@@ -383,7 +476,12 @@ def main():
         sub.add_parser(cmd)
     args = parser.parse_args()
     if args.command == "after":
-        result = after(payload())
+        result = after(payload(), codex=args.codex)
+    elif args.command == "on-complete":
+        data = completed_signal(sys.stdin, args.signal)
+        result = after(data, codex=True, source=data["session"]) if data else {"state": "skip"}
+    elif args.command == "_review":
+        result = review_job(args.id, args.ticket)
     elif args.command in ("next", "topics", "route", "load", "check", "sample", "catalog", "audit", "job"):
         result = run(args)
     else:
